@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from functools import partial
 from multiprocessing import Pool
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal, Optional, Union, List
 
 import click
 import torch
@@ -50,6 +50,120 @@ BOLTZ2_AFFINITY_URL_WITH_FALLBACK = [
     "https://model-gateway.boltz.bio/boltz2_aff.ckpt",
     "https://huggingface.co/boltz-community/boltz-2/resolve/main/boltz2_aff.ckpt",
 ]
+
+
+def parse_devices(devices_input: str) -> Union[int, List[int], str]:
+    """Parse device specification from CLI input.
+    
+    Args:
+        devices_input: Device specification as string
+        
+    Returns:
+        Parsed device specification compatible with PyTorch Lightning:
+        - List[int]: Specific device indices to use
+        - int: Special value (-1 for all devices)
+        - str: "auto" for automatic selection
+        
+    Examples:
+        parse_devices("0") -> [0]  # Use GPU 0 specifically
+        parse_devices("1") -> [1]  # Use GPU 1 specifically
+        parse_devices("2") -> [2]  # Use GPU 2 specifically
+        parse_devices("auto") -> "auto"  # Auto-select devices
+        parse_devices("-1") -> -1  # Use all available GPUs
+        parse_devices("0,2,3") -> [0, 2, 3]  # Use specific GPUs
+    """
+    devices_input = devices_input.strip()
+    
+    # Handle special string cases
+    if devices_input.lower() == "auto":
+        return "auto"
+    
+    if devices_input == "-1":
+        return -1
+        
+    # Check if it contains commas (specific device list)
+    if "," in devices_input:
+        try:
+            device_list = [int(x.strip()) for x in devices_input.split(",")]
+            # Validate all are non-negative integers
+            if all(d >= 0 for d in device_list):
+                return device_list
+            else:
+                raise ValueError("Device indices must be non-negative integers")
+        except ValueError as e:
+            raise click.BadParameter(f"Invalid device specification '{devices_input}': {e}")
+    
+    # Try to parse as single integer
+    try:
+        device_value = int(devices_input)
+        if device_value < -1:
+            raise ValueError("Device value must be -1 or a non-negative integer")
+        
+        # For single digit device specifications, treat as specific device indices
+        # This is more intuitive: --devices 0 = GPU 0, --devices 1 = GPU 1, etc.
+        # PyTorch Lightning needs devices=0 converted to [0] to avoid "invalid" error
+        if device_value >= 0:
+            return [device_value]
+        
+        # Handle special case: -1 means all devices
+        return device_value
+        
+    except ValueError:
+        raise click.BadParameter(
+            f"Invalid device specification '{devices_input}'. "
+            "Use: integer (e.g., '2'), comma-separated list (e.g., '0,2,3'), "
+            "'auto', or '-1' for all devices."
+        )
+
+
+def validate_devices(devices: Union[int, List[int], str], accelerator: str) -> Union[int, List[int], str]:
+    """Validate device specification against available hardware.
+    
+    Args:
+        devices: Parsed device specification
+        accelerator: Accelerator type ("gpu", "cpu", "tpu")
+        
+    Returns:
+        Validated device specification
+        
+    Raises:
+        click.BadParameter: If devices are not available
+    """
+    if accelerator == "cpu":
+        # For CPU, only validate reasonable numbers
+        if isinstance(devices, int) and devices > multiprocessing.cpu_count():
+            click.echo(
+                f"Warning: Requested {devices} CPU processes, but only {multiprocessing.cpu_count()} "
+                f"CPUs available. This may cause performance issues."
+            )
+        return devices
+    
+    elif accelerator == "gpu":
+        # Validate GPU availability
+        if not torch.cuda.is_available():
+            raise click.BadParameter("CUDA is not available, cannot use GPU acceleration")
+        
+        available_gpus = torch.cuda.device_count()
+        
+        if isinstance(devices, list):
+            # Check specific GPU indices
+            invalid_devices = [d for d in devices if d >= available_gpus]
+            if invalid_devices:
+                raise click.BadParameter(
+                    f"Requested GPU(s) {invalid_devices} not available. "
+                    f"Only {available_gpus} GPU(s) available (indices 0-{available_gpus-1})"
+                )
+        elif isinstance(devices, int) and devices > 0:
+            # Check if we have enough GPUs
+            if devices > available_gpus:
+                click.echo(
+                    f"Warning: Requested {devices} GPUs, but only {available_gpus} available. "
+                    f"Will use {available_gpus} GPUs instead."
+                )
+                return available_gpus
+    
+    # For other accelerators (TPU) or special values, pass through
+    return devices
 
 
 @dataclass
@@ -839,9 +953,16 @@ def cli() -> None:
 )
 @click.option(
     "--devices",
-    type=int,
-    help="The number of devices to use for prediction. Default is 1.",
-    default=1,
+    type=str,
+    help=(
+        "Device specification for prediction. Options: "
+        "single integer for specific GPU (e.g., '0' for GPU 0, '1' for GPU 1), "
+        "comma-separated list (e.g., '0,2,3' for specific GPUs), "
+        "'auto' for automatic selection, "
+        "'-1' for all available devices. "
+        "Default is '0'."
+    ),
+    default="0",
 )
 @click.option(
     "--accelerator",
@@ -1045,7 +1166,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
     cache: str = "~/.boltz",
     checkpoint: Optional[str] = None,
     affinity_checkpoint: Optional[str] = None,
-    devices: int = 1,
+    devices: str = "0",
     accelerator: str = "gpu",
     recycling_steps: int = 3,
     sampling_steps: int = 200,
@@ -1128,6 +1249,15 @@ def predict(  # noqa: C901, PLR0915, PLR0912
         else:
             click.echo("MSA server authentication: no credentials provided")
 
+    # Parse and validate device specification
+    try:
+        parsed_devices = parse_devices(devices)
+        validated_devices = validate_devices(parsed_devices, accelerator)
+        click.echo(f"Using devices: {validated_devices} with accelerator: {accelerator}")
+    except click.BadParameter as e:
+        click.echo(f"Error: {e}", err=True)
+        raise click.Abort()
+
     # Create output directories
     data = Path(data).expanduser()
     out_dir = Path(out_dir).expanduser()
@@ -1209,21 +1339,27 @@ def predict(  # noqa: C901, PLR0915, PLR0912
 
     # Set up trainer
     strategy = "auto"
-    if (isinstance(devices, int) and devices > 1) or (
-        isinstance(devices, list) and len(devices) > 1
+    if (isinstance(validated_devices, int) and validated_devices > 1) or (
+        isinstance(validated_devices, list) and len(validated_devices) > 1
     ):
         start_method = "fork" if platform.system() != "win32" and platform.system() != "Windows" else "spawn"
         strategy = DDPStrategy(start_method=start_method)
-        if len(filtered_manifest.records) < devices:
+        # Check if we have more devices than predictions
+        device_count = (
+            len(validated_devices) if isinstance(validated_devices, list)
+            else validated_devices if isinstance(validated_devices, int) and validated_devices > 0
+            else 1  # For "auto", -1, or other special cases
+        )
+        if len(filtered_manifest.records) < device_count:
             msg = (
                 "Number of requested devices is greater "
                 "than the number of predictions, taking the minimum."
             )
             click.echo(msg)
-            if isinstance(devices, list):
-                devices = devices[: max(1, len(filtered_manifest.records))]
+            if isinstance(validated_devices, list):
+                validated_devices = validated_devices[: max(1, len(filtered_manifest.records))]
             else:
-                devices = max(1, min(len(filtered_manifest.records), devices))
+                validated_devices = max(1, min(len(filtered_manifest.records), validated_devices))
 
     # Set up model parameters
     if model == "boltz2":
@@ -1258,7 +1394,7 @@ def predict(  # noqa: C901, PLR0915, PLR0912
         strategy=strategy,
         callbacks=[pred_writer],
         accelerator=accelerator,
-        devices=devices,
+        devices=validated_devices,
         precision=32 if model == "boltz1" else "bf16-mixed",
     )
 
